@@ -27,33 +27,6 @@ class DatasetPreprocessor:
         self.encoders = {}
         self.logger = logging.getLogger(__name__)
 
-    def _load_dataset(self, dataset: pd.DataFrame) -> Dataset:
-
-        target_col = self.config.data_manager.split.target_column
-
-        train_df = dataset.loc[dataset["_split"] == "train"]
-        test_df = dataset.loc[dataset["_split"] == "test"]
-
-        return Dataset(
-            X_train=train_df.drop(columns=[target_col, "_split"]),
-            X_test=test_df.drop(columns=[target_col, "_split"]),
-            y_train=train_df[target_col],
-            y_test=test_df[target_col]
-        )
-
-    @staticmethod
-    def _to_dataframe(data: Dataset) -> pd.DataFrame:
-
-        train = pd.concat([data.X_train, data.y_train], axis=1)
-        test = pd.concat([data.X_test, data.y_test], axis=1)
-
-        train["_split"] = "train"
-        test["_split"] = "test"
-
-        processed_df = pd.concat([train, test], axis=0).sort_index()
-
-        return processed_df
-
     def preprocess(self, datasets: list[pd.DataFrame]) -> list[pd.DataFrame]:
 
         preprocessed_datasets = []
@@ -61,15 +34,20 @@ class DatasetPreprocessor:
         for i, dataset in enumerate(datasets):
             self.logger.info(f"Preprocessing dataset {i}...")
 
-            processed_df = dataset.copy()
+            X_train, X_test, y_train, y_test = dataset
+            data = Dataset(X_train.copy(), X_test.copy(), y_train.copy(), y_test.copy())
 
-            preprocess_configs = self.config.data_manager.dataset[i].preprocess
-            if not preprocess_configs:
-                preprocessed_datasets.append(processed_df)
-                continue
+            preprocess_configs = self.config.data_manager.dataset[i].preprocess or []
+            #if not preprocess_configs:
+            #    preprocessed_datasets.append(processed_df)
+            #    continue
+            ordered_configs = (
+                [c for c in preprocess_configs
+                 if c.method not in (PreprocessMethod.REMOVE_CLASS, PreprocessMethod.REMOVE_DUPLICATE_ROWS)]
+                + [c for c in preprocess_configs if c.method == PreprocessMethod.REMOVE_DUPLICATE_ROWS]
+            )
 
-            for config in preprocess_configs:
-                data = self._load_dataset(processed_df)
+            for config in ordered_configs:
                 method = config.method
 
                 self.logger.debug(f"Applying preprocessing method: {method.value}")
@@ -93,12 +71,11 @@ class DatasetPreprocessor:
                     cols = config.columns or []
 
                 # never preprocess "target_label" or "attack_category" remove from cols
-                if method != PreprocessMethod.REMOVE_CLASS:
-                    cols = [col for col in cols if col not in InternalLabel.__values__()]
+                cols = [col for col in cols if col not in InternalLabel.__values__()]
 
                 match method:
                     case PreprocessMethod.REMOVE_DUPLICATE_ROWS:
-                        processed_df = self._remove_duplicate_rows(data)
+                        data = self._remove_duplicate_rows(data)
                     case PreprocessMethod.REMOVE_NAN_ROWS:
                         data.X_train.replace([np.inf, -np.inf], np.nan, inplace=True)
                         data.X_test.replace([np.inf, -np.inf], np.nan, inplace=True)
@@ -112,36 +89,35 @@ class DatasetPreprocessor:
                         data.X_test = data.X_test.loc[test_mask]
                         data.y_test = data.y_test.loc[test_mask]
 
-                        processed_df = self._to_dataframe(data)
                     case PreprocessMethod.REMOVE_SINGLE_VALUE_COLUMNS:
-                        processed_df = self._remove_single_value_columns(data, cols)
+                        data = self._remove_single_value_columns(data, cols)
                     case PreprocessMethod.REMOVE_CLASS:
-                        processed_df = self._remove_class(data, cols)
+                        data = self._remove_class(data, cols)
                     case PreprocessMethod.REMOVE_COLUMNS:
-                        processed_df = self._remove_columns(data, cols)
+                        data = self._remove_columns(data, cols)
                     case PreprocessMethod.MIN_MAX:
-                        processed_df = self._scale_min_max(data, cols)
+                        data = self._scale_min_max(data, cols)
                     case PreprocessMethod.STANDARD:
-                        processed_df = self._scale_standard(data, cols)
+                        data = self._scale_standard(data, cols)
                     case PreprocessMethod.LABEL:
-                        processed_df = self._encode_label(data, cols)
+                        data = self._encode_label(data, cols)
                     case PreprocessMethod.ONE_HOT:
-                        processed_df = self._encode_one_hot(data, cols)
+                        data = self._encode_one_hot(data, cols)
                     case PreprocessMethod.IMPUTE_MEAN:
-                        processed_df = self._impute(data, cols, strategy="mean")
+                        data = self._impute(data, cols, strategy="mean")
                     case PreprocessMethod.IMPUTE_MEDIAN:
-                        processed_df = self._impute(data, cols, strategy="median")
+                        data = self._impute(data, cols, strategy="median")
                     case PreprocessMethod.IMPUTE_MOST_FREQUENT:
-                        processed_df = self._impute(data, cols, strategy="most_frequent")
+                        data = self._impute(data, cols, strategy="most_frequent")
                     case PreprocessMethod.CAST_NUMERIC:
-                        processed_df = self._cast_numeric(data, cols)
+                        data = self._cast_numeric(data, cols)
                     case PreprocessMethod.NONE:
                         self.logger.info("Preprocessing method 'none' specified; no action taken.")
                     case _:
                         self.logger.error(f"Unsupported normalization method: {method}")
                         raise ValueError(f"Unsupported normalization method {method}")
 
-            preprocessed_datasets.append(processed_df)
+            preprocessed_datasets.append((data.X_train, data.X_test, data.y_train, data.y_test))
 
         self.logger.info("All datasets have been preprocessed.")
 
@@ -151,7 +127,7 @@ class DatasetPreprocessor:
 
         if not classes:
             self.logger.warning("Class removal skipped: no classes specified.")
-            return self._to_dataframe(df)
+            return df
 
         # Remove rows where attack_category is in the list of classes to remove
         train_mask = ~df.y_train.isin(classes)
@@ -180,21 +156,23 @@ class DatasetPreprocessor:
             "removed_test": removed_test
         })
 
-        return self._to_dataframe(df)
+        return df
 
     def _remove_duplicate_rows(self, df: Dataset) -> pd.DataFrame:
 
-        train_mask = ~df.X_train.duplicated(keep="first")
-        test_mask = ~df.X_test.duplicated(keep="first")
+        n_train = len(df.X_train)
 
-        df.X_train = df.X_train.loc[train_mask]
-        df.y_train = df.y_train.loc[train_mask]
+        key = pd.concat([df.X_train, df.X_test], axis=0, ignore_index=True)
+        key["__y"] = np.concatenate([df.y_train.to_numpy(), df.y_test.to_numpy()])
+    
+        keep = ~key.duplicated(keep="first").to_numpy()
+        keep_train, keep_test = keep[:n_train], keep[n_train:]
 
-        df.X_test = df.X_test.loc[test_mask]
-        df.y_test = df.y_test.loc[test_mask]
+        df.X_train, df.y_train = df.X_train.iloc[keep_train], df.y_train.iloc[keep_train]
+        df.X_test, df.y_test = df.X_test.iloc[keep_test], df.y_test.iloc[keep_test]
 
-        dedup_train = int((~train_mask).sum())
-        dedup_test = int((~test_mask).sum())
+        dedup_train = int((~keep_train).sum())
+        dedup_test = int((~keep_test).sum())
 
         dedup_count = dedup_train + dedup_test
         if dedup_count:
@@ -207,7 +185,7 @@ class DatasetPreprocessor:
             "dedup_test": dedup_test
         })
 
-        return self._to_dataframe(df)
+        return df
 
     def _remove_single_value_columns(self, df: Dataset, cols) -> pd.DataFrame:
 
@@ -221,27 +199,27 @@ class DatasetPreprocessor:
             self.logger.info(f"Removing {len(single_val_cols)} single-value columns: {single_val_cols}.")
 
         self.metadata["steps"].append({"action": "remove_single_value_columns", "columns": single_val_cols})
-        return self._to_dataframe(df)
+        return df
 
     def _remove_columns(self, df: Dataset, columns: list[str]) -> pd.DataFrame:
 
         if not columns:
             self.logger.warning("Column removal skipped: no columns specified.")
-            return self._to_dataframe(df)
+            return df
 
         df.X_train = df.X_train.drop(columns=columns)
         df.X_test = df.X_test.drop(columns=columns)
 
         self.logger.info(f"Removed {len(columns)} columns.")
-        self.metadata["steps"].append({"action": "remove_rows", "columns": columns})
+        self.metadata["steps"].append({"action": "remove_columns", "columns": columns})
 
-        return self._to_dataframe(df)
+        return df
 
     def _scale_min_max(self, df: Dataset, columns: list[str]) -> pd.DataFrame:
 
         if not columns:
             self.logger.warning("Min-Max scaling skipped: no columns specified.")
-            return self._to_dataframe(df)
+            return df
 
         scaler = MinMaxScaler()
         df.X_train[columns] = scaler.fit_transform(df.X_train[columns])
@@ -251,13 +229,13 @@ class DatasetPreprocessor:
         self.scalers["min_max"] = scaler
         self.metadata["steps"].append({"action": "min_max_scaling", "columns": columns})
 
-        return self._to_dataframe(df)
+        return df
 
     def _encode_label(self, df: Dataset, columns: list[str]) -> pd.DataFrame:
 
         if not columns:
             self.logger.warning("Label encoding skipped: no columns specified.")
-            return self._to_dataframe(df)
+            return df
 
         for col in columns:
             le = LabelEncoder()
@@ -281,13 +259,13 @@ class DatasetPreprocessor:
         self.logger.info(f"Encoded {len(columns)} columns using label encoding.")
         self.metadata["steps"].append({"action": "encode", "columns": columns, "type": "label_encoding"})
 
-        return self._to_dataframe(df)
+        return df
 
     def _encode_one_hot(self, df: Dataset, columns: list[str]) -> pd.DataFrame:
 
         if not columns:
             self.logger.warning("One-hot encoding skipped: no columns specified.")
-            return self._to_dataframe(df)
+            return df
 
         encoder = OneHotEncoder(sparse_output=False, handle_unknown="ignore")
 
@@ -306,13 +284,13 @@ class DatasetPreprocessor:
         self.logger.info(f"One-hot encoded {len(columns)} columns.")
         self.metadata["steps"].append({"action": "encode", "columns": columns, "type": "one_hot_encoding"})
 
-        return self._to_dataframe(df)
+        return df
 
     def _scale_standard(self, df: Dataset, columns: list[str]) -> pd.DataFrame:
 
         if not columns:
             self.logger.warning("Standard scaling skipped: no columns specified.")
-            return self._to_dataframe(df)
+            return df
 
         scaler = StandardScaler()
         scaler.fit(df.X_train[columns])
@@ -324,7 +302,7 @@ class DatasetPreprocessor:
         self.scalers["standard"] = scaler
         self.metadata["steps"].append({"action": "standard_scaling", "columns": columns})
 
-        return self._to_dataframe(df)
+        return df
 
     def _impute(
         self, df: Dataset, columns: list[str], strategy: Literal["mean", "median", "most_frequent"]
@@ -332,7 +310,7 @@ class DatasetPreprocessor:
 
         if not columns:
             self.logger.warning(f"Imputation with strategy '{strategy}' skipped: no columns specified.")
-            return self._to_dataframe(df)
+            return df
 
         imputer = SimpleImputer(strategy=strategy, keep_empty_features=True)
         imputer.fit(df.X_train[columns])
@@ -342,13 +320,13 @@ class DatasetPreprocessor:
 
         self.logger.info(f"Imputed {len(columns)} columns using strategy '{strategy}'.")
         self.metadata["steps"].append({"action": "impute", "columns": columns, "strategy": strategy})
-        return self._to_dataframe(df)
+        return df
 
     def _cast_numeric(self, df: Dataset, columns: list[str]) -> pd.DataFrame:
 
         if not columns:
             self.logger.warning("Cast to numeric skipped: no columns specified.")
-            return self._to_dataframe(df)
+            return df
 
         for col in columns:
             if col in df.X_train.columns:
@@ -360,4 +338,4 @@ class DatasetPreprocessor:
         self.logger.info(f"Cast {len(columns)} columns to numeric (coerce errors).")
         self.metadata["steps"].append({"action": "cast_numeric", "columns": columns})
 
-        return self._to_dataframe(df)
+        return df

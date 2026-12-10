@@ -31,6 +31,16 @@ class DataManager:
 
         self.logger.info(f"[DEBUG] after construct: {[len(d) for d in datasets]}")
 
+        # --- 1b. Class removal ---
+        preprocessor = DatasetPreprocessor(self.config)
+        for i, df in enumerate(datasets):
+            for cfg in self.config.data_manager.dataset[i].preprocess or []:
+                if cfg.method == PreprocessMethod.REMOVE_CLASS:
+                    df = preprocessor._remove_class(df, cfg.columns or [])
+            datasets[i] = df.reset_index(drop=True)
+            
+        self.logger.info(f"[DEBUG] after class removal: {[len(d) for d in datasets]}")
+
         # --- 2. Data Splitting ---
         splitter = DatasetSplitter(self.config)
         splits = splitter.split(datasets)
